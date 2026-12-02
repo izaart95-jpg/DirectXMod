@@ -10,7 +10,9 @@
 #include "dx11_common.h"
 
 #include <cstdint>
+#include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dx11mc {
@@ -128,8 +130,22 @@ struct Buffer {
     UINT dirtyStart = kNoDirty;
     UINT dirtyEnd = 0;
 
+    // End of the byte range written by writeToBuffer() since the last
+    // "orphan epoch" started.  A write at offset 0 or below this watermark
+    // restarts the epoch (allocator reset / ring wrap) and is allowed to
+    // rename the backing storage (Map WRITE_DISCARD) instead of appending.
+    UINT writeEnd = 0;
+
     // Reusable scratch for whole-buffer pushes; grows to capacity once.
     std::vector<uint8_t> uploadScratch;
+
+    // Lazily grown DYNAMIC copy source for DEFAULT-buffer writes.  Writes go
+    // Map(WRITE_DISCARD) -> memcpy -> CopySubresourceRegion, which never
+    // blocks on draws that still read the destination; UpdateSubresource
+    // (the previous path) makes an implicit internal staging copy that can
+    // stall the CPU behind in-flight work.
+    ComPtr<ID3D11Buffer> upload;
+    UINT uploadCapacity = 0;
 
     // Map state.  A D3D11 map covers the whole buffer; Java sees a slice.
     bool mapped = false;
@@ -172,6 +188,12 @@ struct Pipeline {
     UINT stride = 0;
     std::vector<ComPtr<ID3D11Buffer>> constantBuffers;
     std::vector<UINT> constantBufferSizes;
+    // Last bytes uploaded to each constant-buffer slot.  When a draw binds a
+    // uniform slice whose bytes match the snapshot, the Map(WRITE_DISCARD) +
+    // memcpy + Unmap round-trip is skipped entirely; the slot already holds
+    // exactly those bytes.  Cleared when a slot is grown.
+    std::vector<std::vector<uint8_t>> uniformSnapshots;
+    std::vector<char> uniformSnapshotValid;
     bool closed = false;
 };
 
@@ -279,6 +301,15 @@ struct Device {
     ComPtr<ID3D11BlendState> clearBlend;
     ComPtr<ID3D11DepthStencilState> clearDepth;
     ComPtr<ID3D11RasterizerState> clearRaster;
+
+    // Free-buffer pool (render-thread only; see the buffer-pool comment in
+    // dx11_device.cpp).  Keyed by (usage, capacity); whole Buffer objects are
+    // parked so the ID3D11Buffer, the DYNAMIC upload ring and the CPU shadow
+    // survive a close/recreate cycle.  bufferPoolOrder is FIFO (oldest
+    // first) and drives eviction once bufferPoolBytes exceeds the budget.
+    std::unordered_map<uint64_t, std::vector<Buffer*>> bufferPool;
+    std::deque<Buffer*> bufferPoolOrder;
+    size_t bufferPoolBytes = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -337,6 +368,13 @@ Buffer* createBuffer(
     std::string& error);
 
 void destroyBuffer(Buffer* buffer);
+
+// Buffer-pool maintenance (see the buffer-pool comment in dx11_device.cpp).
+bool bufferPoolEligible(const Buffer* buffer);
+void bufferPoolPush(Device* device, Buffer* buffer);
+Buffer* bufferPoolTake(Device* device, int usage, UINT capacity);
+void bufferPoolDestroyOldest(Device* device);
+void bufferPoolRelease(Buffer* buffer);
 
 Sampler* createSampler(
     Device* device,

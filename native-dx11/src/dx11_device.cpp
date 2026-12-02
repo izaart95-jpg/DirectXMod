@@ -605,6 +605,14 @@ void destroyDevice(Device* device) {
     if (!device) {
         return;
     }
+    // Release pooled buffers before the device goes away: pooled Buffer
+    // objects hold the last references to their ID3D11Buffer and DYNAMIC
+    // upload rings (see the buffer-pool comment above createBuffer).
+    while (!device->bufferPoolOrder.empty()) {
+        bufferPoolDestroyOldest(device);
+    }
+    device->bufferPool.clear();
+    device->bufferPoolBytes = 0;
     if (device->context) {
         device->context->ClearState();
         device->context->Flush();
@@ -1082,6 +1090,166 @@ void destroyTextureView(TextureView* view) {
     delete view;
 }
 
+// ---------------------------------------------------------------------------
+// Buffer pool (DEFAULT buffers only — see the eligibility note below).
+//
+// Region arenas (gl4dx11-perf) are destroyed and recreated at the same sizes
+// over and over while chunks stream in.  On software rasterizers (WARP /
+// Microsoft Basic Render Driver) CreateBuffer, and especially Release of a
+// multi-megabyte buffer, are expensive and can synchronize with frames still
+// in flight; the round-2 profile showed ~15 s of a 2-minute capture inside
+// nativeDestroyBuffer (12 s of that in region-arena growth alone).  Closed
+// DEFAULT buffers therefore go into a per-device pool instead of being
+// released, and equal-size createBuffer calls take them back out.
+//
+// DYNAMIC buffers are NOT pooled.  That was tried in the first round-2
+// revision and measured as a large regression (spark FloIXgPZNc: vanilla's
+// per-frame immediate vertex buffer, freshly created in round 1, became a
+// pooled reuse; its first write each frame hit Map(WRITE_DISCARD) on a
+// backing that last frame's draws still read, and WARP serializes that map
+// against the in-flight work instead of renaming.  The vanilla fence-paced
+// CPU/GPU pipelining collapsed: nativeWriteToBuffer went 0.5% -> 61% of the
+// render thread).  Fresh-backing-per-frame mailing is what keeps DYNAMIC
+// buffers stall-free, so it stays.  DEFAULT buffers are unaffected: their
+// writes go through the rename-safe DYNAMIC upload ring and
+// CopySubresourceRegion, which enqueues asynchronously and never blocks the
+// CPU on the destination's in-flight readers.
+//
+// Safety on reuse: the ID3D11Buffer, the DYNAMIC upload ring and the CPU
+// shadow allocation survive the close/recreate cycle (fresh shadow contents
+// are written on take, matching CreateBuffer semantics).  A pooled buffer is
+// handed out with writeEnd = capacity + 1; it is inert for DEFAULT buffers
+// (their write path never reads it) but would force a WRITE_DISCARD first
+// write if DYNAMIC pooling is ever revisited, avoiding a WRITE_NO_OVERWRITE
+// into the previous owner's in-flight backing.
+//
+// Bound: 128 MiB total, 8 buffers per size class, 64 MiB per single buffer;
+// the oldest pooled buffer is released first (FIFO).  Everything here is
+// render-thread confined like every other device call, so no locking.
+// ---------------------------------------------------------------------------
+constexpr size_t kBufferPoolMaxBytes = size_t(128) * 1024 * 1024;
+constexpr size_t kBufferPoolMaxPerKey = 8;
+constexpr UINT kBufferPoolMaxBufferBytes = UINT(64) * 1024 * 1024;
+
+uint64_t bufferPoolKey(int usage, UINT capacity) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(usage)) << 32)
+           | capacity;
+}
+
+// Buffers carrying lazily created readback (staging) or texel-emulation
+// state are never pooled: those side resources must not silently survive a
+// Java-side close.  Also excludes anything currently mapped, and all
+// DYNAMIC buffers (see the regression note in the pool comment above: a
+// reused DYNAMIC buffer's first WRITE_DISCARD serializes with the previous
+// user's in-flight draws on WARP; DEFAULT buffers never hit that path).
+bool bufferPoolEligible(const Buffer* buffer) {
+    return buffer->device && buffer->buffer
+           && buffer->capacity <= kBufferPoolMaxBufferBytes && !buffer->staging
+           && !buffer->texelTexture && !buffer->texelSrv && !buffer->mapped
+           && (buffer->usage & 2) == 0;  // not USAGE_MAP_WRITE
+}
+
+// Real teardown of a Buffer object (old destroyBuffer body).
+void bufferPoolRelease(Buffer* buffer) {
+    if (!buffer) {
+        return;
+    }
+    buffer->texelSrv.Reset();
+    buffer->texelTexture.Reset();
+    buffer->staging.Reset();
+    buffer->upload.Reset();
+    buffer->uploadCapacity = 0;
+    buffer->buffer.Reset();
+    delete buffer;
+}
+
+// Evicts the oldest pooled buffer (FIFO) and releases it for real.
+void bufferPoolDestroyOldest(Device* device) {
+    if (device->bufferPoolOrder.empty()) {
+        return;
+    }
+    Buffer* oldest = device->bufferPoolOrder.front();
+    device->bufferPoolOrder.pop_front();
+    auto it = device->bufferPool.find(
+        bufferPoolKey(oldest->usage, oldest->capacity));
+    if (it != device->bufferPool.end()) {
+        auto& entries = it->second;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i] == oldest) {
+                entries[i] = entries.back();
+                entries.pop_back();
+                break;
+            }
+        }
+        if (entries.empty()) {
+            device->bufferPool.erase(it);
+        }
+    }
+    device->bufferPoolBytes -= oldest->capacity;
+    bufferPoolRelease(oldest);
+}
+
+void bufferPoolPush(Device* device, Buffer* buffer) {
+    // Reset per-use state; keep the ID3D11Buffer, the DYNAMIC upload ring
+    // and the shadow allocation (assign() reuses its capacity).  writeEnd
+    // is set by bufferPoolTake() when the buffer leaves the pool.
+    buffer->version = 1;
+    buffer->dirtyStart = Buffer::kNoDirty;
+    buffer->dirtyEnd = 0;
+    buffer->mapped = false;
+    buffer->mappedWrite = false;
+    buffer->mappedPtr = nullptr;
+    buffer->mappedOffset = 0;
+    buffer->mappedSize = 0;
+    buffer->mappedViaStaging = false;
+    buffer->mappedShadowOnly = false;
+    buffer->closed = false;
+    buffer->uploadScratch.clear();
+    while (device->bufferPoolBytes + buffer->capacity > kBufferPoolMaxBytes
+           && !device->bufferPoolOrder.empty()) {
+        bufferPoolDestroyOldest(device);
+    }
+    auto& entries = device->bufferPool[bufferPoolKey(buffer->usage,
+                                                     buffer->capacity)];
+    if (entries.size() >= kBufferPoolMaxPerKey) {
+        // Size class full: release this one immediately.
+        bufferPoolRelease(buffer);
+        return;
+    }
+    entries.push_back(buffer);
+    device->bufferPoolOrder.push_back(buffer);
+    device->bufferPoolBytes += buffer->capacity;
+}
+
+Buffer* bufferPoolTake(Device* device, int usage, UINT capacity) {
+    const uint64_t key = bufferPoolKey(usage, capacity);
+    auto it = device->bufferPool.find(key);
+    if (it == device->bufferPool.end() || it->second.empty()) {
+        return nullptr;
+    }
+    Buffer* buffer = it->second.back();
+    it->second.pop_back();
+    if (it->second.empty()) {
+        device->bufferPool.erase(it);
+    }
+    // Remove from the eviction order (linear scan; the pool is small).
+    for (auto entry = device->bufferPoolOrder.begin();
+         entry != device->bufferPoolOrder.end(); ++entry) {
+        if (*entry == buffer) {
+            device->bufferPoolOrder.erase(entry);
+            break;
+        }
+    }
+    device->bufferPoolBytes -= buffer->capacity;
+    // Inert for DEFAULT buffers (only the DYNAMIC write/map paths read
+    // writeEnd), but it guarantees a WRITE_DISCARD first write if DYNAMIC
+    // pooling is ever revisited: without it, a first write above offset 0
+    // would append with WRITE_NO_OVERWRITE into the previous owner's
+    // backing while its draws may still be in flight.
+    buffer->writeEnd = buffer->capacity + 1;
+    return buffer;
+}
+
 Buffer* createBuffer(
     Device* device,
     int usage,
@@ -1094,14 +1262,30 @@ Buffer* createBuffer(
         return nullptr;
     }
 
-    Buffer* buffer = new Buffer();
-    buffer->device = device;
-    buffer->size = size;
-    buffer->usage = usage;
-
     const bool dynamic = (usage & 2) != 0;  // USAGE_MAP_WRITE
     const UINT alignment = (usage & 128) ? 16u : 4u;
     const UINT capacity = (size + alignment - 1) & ~(alignment - 1);
+
+    // Pooled reuse (see the buffer-pool comment above).  Only no-initial-data
+    // requests qualify: the pool holds DEFAULT buffers only, and DEFAULT
+    // initial uploads have no cheap replay — they keep the CreateBuffer
+    // path.
+    const bool hasInit = initialData && initialSize > 0;
+    Buffer* buffer = !hasInit ? bufferPoolTake(device, usage, capacity)
+                              : nullptr;
+    if (buffer) {
+        buffer->size = size;
+        if (needsShadow(usage)) {
+            buffer->hasShadow = true;
+            buffer->shadow.assign(size, 0);
+        }
+        return buffer;
+    }
+
+    buffer = new Buffer();
+    buffer->device = device;
+    buffer->size = size;
+    buffer->usage = usage;
     buffer->capacity = capacity;
 
     D3D11_BUFFER_DESC desc{};
@@ -1164,11 +1348,15 @@ void destroyBuffer(Buffer* buffer) {
     if (!buffer) {
         return;
     }
-    buffer->texelSrv.Reset();
-    buffer->texelTexture.Reset();
-    buffer->staging.Reset();
-    buffer->buffer.Reset();
-    delete buffer;
+    // Park reusable buffers in the device pool instead of releasing them
+    // (see the buffer-pool comment above createBuffer); everything else —
+    // readback staging, texel emulation, oversized, or already released —
+    // goes through the real teardown.
+    if (bufferPoolEligible(buffer)) {
+        bufferPoolPush(buffer->device, buffer);
+        return;
+    }
+    bufferPoolRelease(buffer);
 }
 
 Sampler* createSampler(
@@ -1258,6 +1446,45 @@ bool ensureStagingBuffer(Buffer* buffer, std::string& error) {
         error = "CreateBuffer(staging) failed: " + hresultToString(hr);
         return false;
     }
+    return true;
+}
+
+// DYNAMIC copy source for DEFAULT-buffer writes (see writeToBuffer).  Grows
+// geometrically to the largest write seen so far and never shrinks.
+bool ensureUploadBuffer(Buffer* buffer, UINT needed, std::string& error) {
+    if (buffer->upload && buffer->uploadCapacity >= needed) {
+        return true;
+    }
+    UINT capacity = buffer->uploadCapacity > 0 ? buffer->uploadCapacity : needed;
+    // The doubling must not wrap UINT on absurd sizes; bail out with an error
+    // instead of looping forever or creating a truncated buffer.
+    while (capacity < needed && capacity <= 0x7FFFFFFFu) {
+        capacity *= 2;
+    }
+    if (capacity < needed) {
+        error = "CreateBuffer(upload) refused: " + std::to_string(needed)
+                + " bytes exceeds the maximum buffer size";
+        return false;
+    }
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = capacity;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    // The D3D11 runtime only allows DYNAMIC buffers to be created with one of
+    // the vertex/index/constant bind flags; BindFlags=0 (the staging
+    // combination) is rejected with E_INVALIDARG.  This buffer is only ever a
+    // CopyResource/CopySubresourceRegion source, where bind flags do not
+    // matter, so declaring VB|IB is free.
+    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Buffer> next;
+    const HRESULT hr = buffer->device->device->CreateBuffer(
+        &desc, nullptr, next.GetAddressOf());
+    if (FAILED(hr)) {
+        error = "CreateBuffer(upload) failed: " + hresultToString(hr);
+        return false;
+    }
+    buffer->upload = std::move(next);
+    buffer->uploadCapacity = capacity;
     return true;
 }
 
@@ -1389,9 +1616,23 @@ bool writeToBuffer(
     const bool dynamic = (buffer->usage & 2) != 0;
     if (dynamic) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const bool whole = offset == 0 && size == buffer->size;
+        // Orphan-on-restart, append-on-continue.  A write at offset 0 (fresh
+        // allocator round / new frame) or below the previous write watermark
+        // (allocator reset, ring wrap) starts a new epoch: Map(WRITE_DISCARD)
+        // lets the driver rename the storage, so the CPU never waits for draws
+        // that still read the previous backing (the old bytes stay alive until
+        // those draws complete).  Writes that continue above the watermark
+        // append with WRITE_NO_OVERWRITE into the current backing, which is
+        // the vanilla-GL equivalent of appending to a freshly orphaned VBO.
+        //
+        // The old code only discarded when the write covered the whole
+        // resource.  Every partial upload therefore used WRITE_NO_OVERWRITE on
+        // a buffer that was still in flight from the previous frame's draws,
+        // and the driver drained the GPU inside the Map.  In the sampled
+        // profile that single wait was 76% of the render thread.
+        const bool newEpoch = offset == 0 || offset < buffer->writeEnd;
         const D3D11_MAP mapType =
-            whole ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
+            newEpoch ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
         const HRESULT hr = buffer->device->context->Map(
             buffer->buffer.Get(), 0, mapType, 0, &mapped);
         if (FAILED(hr)) {
@@ -1401,11 +1642,18 @@ bool writeToBuffer(
         if (size > 0) {
             std::memcpy(static_cast<uint8_t*>(mapped.pData) + offset, data, size);
         }
-        if (whole && buffer->capacity > buffer->size) {
+        if (offset == 0 && size == buffer->size && buffer->capacity > buffer->size) {
             std::memset(static_cast<uint8_t*>(mapped.pData) + buffer->size, 0,
                         buffer->capacity - buffer->size);
         }
         buffer->device->context->Unmap(buffer->buffer.Get(), 0);
+        if (newEpoch) {
+            // The epoch restarted: everything before this write is gone from
+            // the new backing, so the watermark restarts at the write end.
+            buffer->writeEnd = offset + size;
+        } else if (offset + size > buffer->writeEnd) {
+            buffer->writeEnd = offset + size;
+        }
         // The Map above made the whole GPU copy match the shadow.
         buffer->dirtyStart = Buffer::kNoDirty;
         buffer->dirtyEnd = 0;
@@ -1418,26 +1666,8 @@ bool writeToBuffer(
         return updateDefaultBufferFromShadow(buffer, error);
     }
 
-    // Full-buffer write.
-    if (offset == 0 && size == buffer->size) {
-        std::vector<uint8_t> padded(buffer->capacity, 0);
-        if (size > 0) {
-            std::memcpy(padded.data(), data, size);
-        }
-        buffer->device->context->UpdateSubresource(
-            buffer->buffer.Get(), 0, nullptr, padded.data(), 0, 0);
-        return true;
-    }
-
-    // Partial write without a CPU shadow.  UpdateSubresource with a byte box
-    // is copied into the command buffer before it returns, and it is ordered
-    // against earlier draws, unlike Map(WRITE_NO_OVERWRITE) on a dynamic
-    // buffer.  Region arenas write one section at a time into large buffers,
-    // so the old staging-copy path (copy the whole resource twice per upload)
-    // was unusably expensive.
-    //
-    // Shader-constant buffers are the only resource type that cannot be
-    // partially updated.  They are small, so keep the staging copy for them.
+    // Constant buffers cannot be partially updated at all; keep the staging
+    // copy for them (they are small).
     if ((buffer->usage & 128) != 0) {
         if (!ensureStagingBuffer(buffer, error)) {
             return false;
@@ -1459,15 +1689,60 @@ bool writeToBuffer(
         return true;
     }
 
-    D3D11_BOX box{};
-    box.left = offset;
-    box.right = offset + size;
-    box.top = 0;
-    box.bottom = 1;
-    box.front = 0;
-    box.back = 1;
-    buffer->device->context->UpdateSubresource(
-        buffer->buffer.Get(), 0, &box, data, 0, 0);
+    // Vertex/index/COPY buffers without a CPU shadow are written through the
+    // reusable DYNAMIC upload buffer: Map(WRITE_DISCARD) renames the backing
+    // (never waits), then CopySubresourceRegion moves the bytes on the GPU,
+    // ordered against earlier draws.  UpdateSubresource, which this path used
+    // before, copies through an implicit internal staging allocation whose
+    // ordering guarantees can stall the CPU behind in-flight draws.
+    const bool fullWrite = offset == 0 && size == buffer->size;
+    if (size == 0 && !fullWrite) {
+        // A zero-width partial write: the old zero-width UpdateSubresource box
+        // was a no-op, so do not bother creating/mapping an upload buffer.
+        return true;
+    }
+    if (!ensureUploadBuffer(
+            buffer,
+            fullWrite ? std::max<UINT>(size, buffer->capacity) : size,
+            error)) {
+        return false;
+    }
+    ID3D11DeviceContext* context = buffer->device->context.Get();
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context->Map(
+        buffer->upload.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) {
+        error = "Map(upload) failed: " + hresultToString(hr);
+        return false;
+    }
+    if (size > 0) {
+        std::memcpy(mapped.pData, data, size);
+    }
+    if (fullWrite && buffer->uploadCapacity > buffer->size) {
+        // Keep the old UpdateSubresource behaviour of zeroing the alignment
+        // tail past the logical size; draws never reference those bytes.
+        std::memset(static_cast<uint8_t*>(mapped.pData) + buffer->size, 0,
+                    std::min<UINT>(buffer->uploadCapacity, buffer->capacity)
+                        - buffer->size);
+    }
+    context->Unmap(buffer->upload.Get(), 0);
+
+    if (fullWrite && buffer->uploadCapacity == buffer->capacity) {
+        // Sizes match, so the whole resource can be replaced in one copy.
+        context->CopyResource(buffer->buffer.Get(), buffer->upload.Get());
+        return true;
+    }
+
+    D3D11_BOX sourceBox{};
+    sourceBox.left = 0;
+    sourceBox.right = size;
+    sourceBox.top = 0;
+    sourceBox.bottom = 1;
+    sourceBox.front = 0;
+    sourceBox.back = 1;
+    context->CopySubresourceRegion(
+        buffer->buffer.Get(), 0, offset, 0, 0,
+        buffer->upload.Get(), 0, &sourceBox);
     return true;
 }
 
@@ -1525,8 +1800,21 @@ void* mapBuffer(
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (dynamic) {
         const bool whole = offset == 0 && size == buffer->size;
-        buffer->mapType =
-            whole ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
+        // A buffer straight out of the pool (bufferPoolTake sets writeEnd =
+        // capacity + 1) must rename on its first write-like operation even
+        // for a partial map: WRITE_NO_OVERWRITE would edit the previous
+        // owner's backing while its draws are still in flight.  DISCARD
+        // hands the writer a fresh (undefined-content) backing, which is
+        // exactly what a freshly created buffer would contain.
+        const bool pooledFirstUse = buffer->writeEnd > buffer->capacity;
+        buffer->mapType = whole || pooledFirstUse
+                              ? D3D11_MAP_WRITE_DISCARD
+                              : D3D11_MAP_WRITE_NO_OVERWRITE;
+        if (pooledFirstUse) {
+            // Consume the marker; later partial maps append into the new
+            // backing like normal.
+            buffer->writeEnd = 0;
+        }
         const HRESULT hr = buffer->device->context->Map(
             buffer->buffer.Get(), 0, buffer->mapType, 0, &mapped);
         if (FAILED(hr)) {
@@ -2286,6 +2574,8 @@ Pipeline* createPipeline(Device* device, const PipelineDesc& desc, std::string& 
 
     pipeline->constantBuffers.resize(desc.uniformBufferSizes.size());
     pipeline->constantBufferSizes.resize(desc.uniformBufferSizes.size());
+    pipeline->uniformSnapshots.resize(desc.uniformBufferSizes.size());
+    pipeline->uniformSnapshotValid.assign(desc.uniformBufferSizes.size(), 0);
     for (size_t slot = 0; slot < desc.uniformBufferSizes.size(); ++slot) {
         UINT size = desc.uniformBufferSizes[slot];
         size = std::max<UINT>(size, 16);
@@ -2486,13 +2776,14 @@ void destroyRenderPass(RenderPass* pass) {
         return;
     }
     Device* device = pass->device;
+    // Release the render targets and the SRVs that may alias them, so a later
+    // pass (or a texture sampled between passes) cannot conflict with this
+    // pass's attachments.  Shader / input-layout / vertex / index bindings are
+    // deliberately left alone: passSetPipeline rebinds all of them before any
+    // draw of the next pass can run, and clearing them here cost five
+    // redundant driver calls per pass (~30-60 passes per frame).
     device->context->OMSetRenderTargets(0, nullptr, nullptr);
     unbindPixelAndVertexResources(device);
-    device->context->IASetInputLayout(nullptr);
-    device->context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
-    device->context->IASetVertexBuffers(0, 0, nullptr, nullptr, nullptr);
-    device->context->VSSetShader(nullptr, nullptr, 0);
-    device->context->PSSetShader(nullptr, nullptr, 0);
     pass->fanIndexBuffer.Reset();
     pass->fanIndexCapacity = 0;
     delete pass;
@@ -2500,6 +2791,14 @@ void destroyRenderPass(RenderPass* pass) {
 
 void passSetPipeline(RenderPass* pass, Pipeline* pipeline) {
     if (!pass || !pipeline || pass->closed) {
+        return;
+    }
+    // D3D11 context state persists between draws, and nothing else touches the
+    // per-pipeline state on the immediate context (uniform slots are rebound
+    // by passSetUniform when a slot grows; scissor and viewport are pass
+    // state).  Vanilla sets the pipeline before every draw, so a repeat
+    // setPipeline of the already-bound pipeline is pure driver-call overhead.
+    if (pass->pipeline == pipeline) {
         return;
     }
     pass->pipeline = pipeline;
@@ -2591,6 +2890,8 @@ void passSetUniform(RenderPass* pass, UINT slot, Buffer* buffer, UINT offset, UI
         }
         pass->pipeline->constantBuffers[slot] = std::move(grown);
         pass->pipeline->constantBufferSizes[slot] = needed;
+        pass->pipeline->uniformSnapshotValid[slot] = 0;
+        pass->pipeline->uniformSnapshots[slot].clear();
         // Rebind every slot because the pipeline may have been set before the
         // buffer was grown.
         const UINT count = static_cast<UINT>(pass->pipeline->constantBuffers.size());
@@ -2600,6 +2901,18 @@ void passSetUniform(RenderPass* pass, UINT slot, Buffer* buffer, UINT offset, UI
         }
         pass->device->context->VSSetConstantBuffers(0, count, buffers.data());
         pass->device->context->PSSetConstantBuffers(0, count, buffers.data());
+    }
+
+    // Skip the upload when the slot already holds exactly these bytes: the
+    // snapshot avoids a Map(WRITE_DISCARD) + memset + memcpy + Unmap round
+    // trip per draw for uniforms that did not change since the last draw.
+    if (pass->pipeline->uniformSnapshotValid[slot]
+        && pass->pipeline->uniformSnapshots[slot].size() == size
+        && size > 0
+        && std::memcmp(
+               pass->pipeline->uniformSnapshots[slot].data(), source, size)
+               == 0) {
+        return;
     }
 
     ID3D11Buffer* destination = pass->pipeline->constantBuffers[slot].Get();
@@ -2622,6 +2935,13 @@ void passSetUniform(RenderPass* pass, UINT slot, Buffer* buffer, UINT offset, UI
         std::memcpy(mapped.pData, source, std::min(size, capacity));
     }
     pass->device->context->Unmap(destination, 0);
+
+    std::vector<uint8_t>& snapshot = pass->pipeline->uniformSnapshots[slot];
+    snapshot.resize(size);
+    if (size > 0) {
+        std::memcpy(snapshot.data(), source, size);
+    }
+    pass->pipeline->uniformSnapshotValid[slot] = 1;
 }
 
 void passSetTexelBuffer(RenderPass* pass, UINT slot, Buffer* buffer, int format) {

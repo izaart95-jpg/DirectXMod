@@ -70,9 +70,13 @@ final class Dx11RenderPass implements RenderPass {
             throw new IllegalStateException("Can't use a closed render pass");
         }
         this.pipeline = this.device.getOrCompilePipeline(pipeline);
-        if (this.pipeline.isValid()) {
+        // The pipeline cache returns the same compiled object for the same
+        // RenderPipeline, and D3D11 keeps the bound pipeline state between
+        // draws, so re-issuing the native bind for the already-applied
+        // pipeline (vanilla sets it before every draw) is pure overhead.
+        if (this.pipeline.isValid() && this.pipeline != this.appliedPipeline) {
             Dx11Native.nativePassSetPipeline(this.handle, this.pipeline.handle());
-        } else {
+        } else if (!this.pipeline.isValid()) {
             LOGGER.error("[dx11] Pipeline {} is invalid", pipeline.getLocation());
         }
         // Slot mappings are per pipeline; start binding caches over.
